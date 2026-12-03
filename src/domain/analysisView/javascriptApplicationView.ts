@@ -1,9 +1,11 @@
+import { viewParentIdentity } from "./viewParentIdentity.js";
+import { appendToMapList } from "../appendToMapList.js";
 import { isImmutableJsonSnapshot } from "../immutableJson.js";
 import { isJavaScriptModuleUnit } from "../javascript/javascriptModuleUnits.js";
 import {
-  AnalysisInputError,
-  type AnalysisInputIssue,
-} from "../analysisErrorCore.js";
+  analysisViewInputError,
+  invalidAnalysisView,
+} from "./analysisViewErrors.js";
 import type { AnalysisError } from "../analysisErrorBase.js";
 import { uniqueSorted } from "../canonicalOrdering.js";
 import { jsonObjectSchema, type JsonValue } from "../jsonValue.js";
@@ -34,27 +36,12 @@ import {
 } from "./analysisViewCoverage.js";
 import type { AnalysisViewParent } from "./analysisViewParent.js";
 import {
-  assertOwnedView,
+  ownedView,
   type AdmittedView,
   type ItemAnalysisView,
   type PageAnalysisView,
   type SummaryAnalysisView,
 } from "./analysisViewShape.js";
-
-const OPERATION = "inspect_analysis_view";
-
-const inputError = (
-  issues: readonly AnalysisInputIssue[],
-): AnalysisInputError => new AnalysisInputError(OPERATION, undefined, issues);
-
-const jsIncompatible = (detail: string): AnalysisError =>
-  inputError([
-    {
-      path: ["view"],
-      reason: "invalid_value",
-      message: detail,
-    },
-  ]);
 
 /** Every exact module path or original source-map reference retained by a node. */
 const javascriptModulePaths = (node: ApplicationNode): readonly string[] => {
@@ -127,19 +114,13 @@ const buildModuleIndex = (nodes: readonly ApplicationNode[]): ModuleIndex => {
       byNodeId.has(entry.node.node_id) ? null : entry,
     );
     if (entry.paths.length === 0) {
-      const existing = nodesByPath.get(null);
-      if (existing === undefined) nodesByPath.set(null, [entry]);
-      else existing.push(entry);
+      appendToMapList(nodesByPath, null, entry);
     } else {
       for (const path of entry.paths) {
-        const existing = nodesByPath.get(path);
-        if (existing === undefined) nodesByPath.set(path, [entry]);
-        else existing.push(entry);
+        appendToMapList(nodesByPath, path, entry);
       }
     }
-    const kindList = nodesByKind.get(entry.node.kind);
-    if (kindList === undefined) nodesByKind.set(entry.node.kind, [entry]);
-    else kindList.push(entry);
+    appendToMapList(nodesByKind, entry.node.kind, entry);
   }
   return { moduleEntries: entries, byNodeId, nodesByPath, nodesByKind };
 };
@@ -348,9 +329,7 @@ const parentFields = (
   return {
     limitationCount: mergedLimitations.length,
     fields: {
-      parent_evidence_id: parent.evidenceId,
-      parent_operation: "analyze_javascript_application" as const,
-      parent_digest: parent.evidenceId.slice(3),
+      ...viewParentIdentity(parent, "analyze_javascript_application"),
       artifact: {
         path: analysis.input_path,
         sha256: analysis.root_artifact_sha256,
@@ -398,14 +377,10 @@ const selectModule = (
         ? index.byNodeId.get(selector.node_id)
         : findSingleNodeById(analysis.graph.nodes, selector.node_id);
     if (selected !== undefined && selected !== null) return ok(selected);
-    return err(
-      inputError([
-        {
-          path: ["view", "selector", "node_id"],
-          reason: "invalid_value",
-          message: `No module has node_id ${JSON.stringify(selector.node_id)}. Page the modules collection to inspect available identities.`,
-        },
-      ]),
+    return invalidAnalysisView(
+      `No module has node_id ${JSON.stringify(selector.node_id)}. Page the modules collection to inspect available identities.`,
+      "selector",
+      "node_id",
     );
   }
   if ("path" in selector) {
@@ -423,17 +398,13 @@ const selectModule = (
         return ok({ ...selected, path: selector.path });
     }
     if (matches.length === 0)
-      return err(
-        inputError([
-          {
-            path: ["view", "selector", "path"],
-            reason: "invalid_value",
-            message: `No module has path ${JSON.stringify(selector.path)}. Page the modules collection to inspect exact paths and node_id values.`,
-          },
-        ]),
+      return invalidAnalysisView(
+        `No module has path ${JSON.stringify(selector.path)}. Page the modules collection to inspect exact paths and node_id values.`,
+        "selector",
+        "path",
       );
     return err(
-      inputError([
+      analysisViewInputError([
         {
           path: ["view", "selector", "path"],
           reason: "invalid_value",
@@ -443,8 +414,8 @@ const selectModule = (
       ]),
     );
   }
-  return err(
-    jsIncompatible("Module items are selected by exact path or node_id."),
+  return invalidAnalysisView(
+    "Module items are selected by exact path or node_id.",
   );
 };
 
@@ -452,22 +423,9 @@ const selectModule = (
 export const projectJavaScriptApplicationView = (
   parent: AnalysisViewParent,
   analysis: JavaScriptApplicationAnalysisResult,
-  view: AdmittedView,
+  admitted: AdmittedView,
 ) => {
-  if (
-    view.kind !== "summary" &&
-    view.kind !== "item" &&
-    view.kind !== "page" &&
-    view.kind !== "javascript" &&
-    view.kind !== "javascript-facts" &&
-    view.kind !== "javascript-fact-groups"
-  )
-    return err(
-      jsIncompatible(
-        "JavaScript application Evidence supports summary, module item/page, typed module references, selected JavaScript facts or JavaScript fact groups.",
-      ),
-    );
-  assertOwnedView<
+  const view = ownedView<
     | SummaryAnalysisView
     | ItemAnalysisView
     | PageAnalysisView
@@ -475,7 +433,7 @@ export const projectJavaScriptApplicationView = (
     | z.output<typeof javascriptFactsViewRequestSchema>
     | z.output<typeof javascriptFactGroupsViewRequestSchema>
   >(
-    view,
+    admitted,
     "summary",
     "item",
     "page",
@@ -483,6 +441,10 @@ export const projectJavaScriptApplicationView = (
     "javascript-facts",
     "javascript-fact-groups",
   );
+  if (view === undefined)
+    return invalidAnalysisView(
+      "JavaScript application Evidence supports summary, module item/page, typed module references, selected JavaScript facts or JavaScript fact groups.",
+    );
   const sourceCoverage = javascriptApplicationSourceCoverage(analysis);
   const { fields: shared, limitationCount } = parentFields(
     parent,
@@ -581,10 +543,8 @@ export const projectJavaScriptApplicationView = (
   }
   if (view.kind === "item") {
     if (view.collection !== "modules")
-      return err(
-        jsIncompatible(
-          "Section and symbol collections apply to inspect_binary_layout Evidence.",
-        ),
+      return invalidAnalysisView(
+        "Section and symbol collections apply to inspect_binary_layout Evidence.",
       );
     const selected = selectModule(analysis, view.selector);
     if (!selected.ok) return selected;
@@ -597,10 +557,8 @@ export const projectJavaScriptApplicationView = (
     });
   }
   if (view.kind !== "page" || view.collection !== "modules")
-    return err(
-      jsIncompatible(
-        "Section and symbol collections apply to inspect_binary_layout Evidence.",
-      ),
+    return invalidAnalysisView(
+      "Section and symbol collections apply to inspect_binary_layout Evidence.",
     );
   const { entries, total } = modulePage(analysis, view);
   const items = entries.map(({ node, path }) => ({
